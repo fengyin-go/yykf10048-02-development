@@ -364,6 +364,7 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
   '剩余额度': '配额配置样例3',
   '负责人': '配额配置样例3',
   '附注': '配额配置样例3'}],
+    "quota_ledger": [],
     "schedule": [{'id': 1,
   'status': '草稿',
   'pending': True,

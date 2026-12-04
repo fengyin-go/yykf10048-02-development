@@ -77,3 +77,52 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 配额周期结算（额度结算单）
+
+配额配置页在原台账清单之外，新增按配额周期（如 Q7）展示的**额度结算视图**
+（`frontend/src/views/QuotaSettlement.vue`），逐笔列示结算单上的占用、归还与待核事项。
+
+领域逻辑在 `backend/app/services/settlement.py`（单例 `settlement`，同时注册为
+`quota_ledger` / `quota_settlement` / `settlement` 服务），数据以周期结算单行
+存于 `modules` 表的 `quota_ledger` 记录中，跨模块写入（租约登记 → 结算单 →
+配额台账）通过 `Store.module_records` 复用同一事务原子提交。
+
+核心口径与规则：
+
+- 周期开立时给定额度上限（Q7 开 5 次即 `额度上限=5`）；
+  `余额 = 额度上限 − 未归还占用数量（含已占用、待核、已核销）`。
+- 租约分配提交（`POST /api/lease`）时按 `任务类型`/`配额周期` 命中周期，
+  依据结算单建立唯一**占用编号**（`OCC-<周期>-<序号>`）并发出首次启动答复；
+  同一占用编号重复扣减幂等，只扣一次。
+- 撤回租约经 `POST /api/lease/{id}/actions`（`撤回记录`）回写结算单：
+  已有启动答复但启动回执迟到的占用转入**待核**，额度保留、不得转给下一份登记，
+  无争议余额仍可继续发放；无启动证据或补送「未启动」凭据的占用直接**归还**。
+- 执行器重连后按原号补送凭据（`.../occupations/{编号}/receipt`，
+  `credential=启动|未启动`）；当班人员据此 `reconcile`（核销，额度确认消耗）
+  或 `release`（归还，额度退回，重复归还幂等）。
+- 周期 `close`（结束）时按同一口径冻结快照；之后重新打开
+  `GET /api/quota/settlement?period=Q7` 仍返回原周期计算结果，且冻结周期拒绝新占用。
+- 尚未建立占用的租约执行 `租约确认` 会被拒绝（`ok=false`）。
+
+主要接口（均有别名路径，详见 `backend/app/routers/settlement.py`）：
+
+```text
+GET  /api/quota/periods                         周期摘要列表
+POST /api/quota/periods                          开立周期 {周期, 额度上限}
+GET  /api/quota/settlement?period=Q7             周期结算视图（占用/归还/待核/余额）
+GET  /api/quota/settlement/Q7                    同上（路径参数）
+POST /api/quota/periods/Q7/close                 结束并冻结周期
+POST /api/quota/periods/Q7/occupations           按编号幂等占用
+POST /api/quota/periods/Q7/occupations/<号>/startup-reply
+POST /api/quota/periods/Q7/occupations/<号>/receipt   {credential: 启动|未启动}
+POST /api/quota/periods/Q7/occupations/<号>/reconcile
+POST /api/quota/periods/Q7/occupations/<号>/release
+POST /api/quota/settlement/action                中文动作名统一分派入口
+```
+
+验收剧本的服务级回归见 `backend/tests/test_quota_settlement.py`
+（Q7 开 5 登记两份 → 两个占用编号与余额 3；结束后视图仍为 3；
+撤回第一份产生唯一待核且不二次发放；补送凭据后核销/归还，下一份按实际额度办理；
+无占用租约确认失败）。
+

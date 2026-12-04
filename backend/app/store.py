@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.seed import SEED_ROWS
 
@@ -37,13 +38,73 @@ class Store:
             records = self.read(db, module)
             token = self.active.set((db, module, records))
             try:
-                yield
+                yield records
                 db.execute(
                     "UPDATE modules SET records=? WHERE name=?",
                     (json.dumps(records, ensure_ascii=False), module),
                 )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def module_records(self, module):
+        """取得某模块的可变记录列表并在退出时持久化。
+
+        若当前线程已在另一个模块的 ``edit`` 事务中，则复用同一连接与事务，
+        跨模块（租约登记 -> 额度结算单 -> 配额台账）的写入因此原子提交；
+        否则为该模块单独开启一个写事务。
+        """
+        active = self.active.get()
+        if active is not None and active[1] == module:
+            yield active[2]
+            return
+        if active is not None:
+            db = active[0]
+            records = self.read(db, module)
+            try:
+                yield records
+            except Exception:
+                raise
+            else:
+                db.execute(
+                    "INSERT INTO modules(name, records) VALUES (?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                    (module, json.dumps(records, ensure_ascii=False)),
+                )
+            return
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            records = self.read(db, module)
+            token = self.active.set((db, module, records))
+            try:
+                yield records
+                db.execute(
+                    "UPDATE modules SET records=? WHERE name=?",
+                    (json.dumps(records, ensure_ascii=False), module),
+                )
+            finally:
+                self.active.reset(token)
+
+    def save_records(self, module: str, records: list[dict[str, Any]]) -> None:
+        """直接持久化一个模块的记录；活动事务内则写入同一事务。"""
+        payload = json.dumps(records, ensure_ascii=False)
+        active = self.active.get()
+        if active is not None:
+            db, current, _records = active
+            if current == module:
+                return
+            db.execute(
+                "INSERT INTO modules(name, records) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                (module, payload),
+            )
+            return
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO modules(name, records) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                (module, payload),
+            )
 
     @staticmethod
     def read(db, module):
